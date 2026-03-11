@@ -230,21 +230,22 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 		auto& distances = distancess[thread_n];
 
 		// Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
-		switch (search_method) {
-		case KDTREE:
-			target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
-			break;
-		case DIRECT26:
-			target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
-			break;
-		default:
-		case DIRECT7:
-			target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
-			break;
-		case DIRECT1:
-			target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
-			break;
-		}
+		// switch (search_method) {
+		// case KDTREE:
+		// 	target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
+		// 	break;
+		// case DIRECT26:
+		// 	target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
+		// 	break;
+		// default:
+		// case DIRECT7:
+		// 	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+		// 	break;
+		// case DIRECT1:
+		// 	target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
+		// 	break;
+		// }
+    	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
 
 		double score_pt = 0;
 		Eigen::Matrix<double, 6, 1> score_gradient_pt = Eigen::Matrix<double, 6, 1>::Zero();
@@ -569,21 +570,23 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
     // Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
     std::vector<TargetGridLeafConstPtr> neighborhood;
     std::vector<float> distances;
-		switch (search_method) {
-		case KDTREE:
-			target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
-			break;
-		case DIRECT26:
-			target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
-			break;
-		default:
-		case DIRECT7:
-			target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
-			break;
-		case DIRECT1:
-			target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
-			break;
-		}
+		// switch (search_method) {
+		// case KDTREE:
+		// 	target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
+		// 	break;
+		// case DIRECT26:
+		// 	target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
+		// 	break;
+		// default:
+		// case DIRECT7:
+		// 	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+		// 	break;
+		// case DIRECT1:
+		// 	target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
+		// 	break;
+		// }
+    	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+
 
     for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin (); neighborhood_it != neighborhood.end (); neighborhood_it++)
     {
@@ -944,22 +947,23 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::calculate
 		// Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
 		std::vector<TargetGridLeafConstPtr> neighborhood;
 		std::vector<float> distances;
-		switch (search_method) {
-		case KDTREE:
-			target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
-			break;
-		case DIRECT26:
-			target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
-			break;
-		default:
-		case DIRECT7:
-			target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
-			break;
-		case DIRECT1:
-			target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
-			break;
-		}
-
+		// switch (search_method) {
+		// case KDTREE:
+		// 	target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
+		// 	break;
+		// case DIRECT26:
+		// 	target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
+		// 	break;
+		// default:
+		// case DIRECT7:
+		// 	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+		// 	break;
+		// case DIRECT1:
+		// 	target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
+		// 	break;
+		// }
+               
+    target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
 		for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin(); neighborhood_it != neighborhood.end(); neighborhood_it++)
 		{
 			TargetGridLeafConstPtr cell = *neighborhood_it;
