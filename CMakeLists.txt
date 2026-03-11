@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.10)
 project(PCLOMP VERSION "1.0.0")
 
+set(CMAKE_BUILD_TYPE Release)
+set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+
 include(GNUInstallDirs)
 
-find_package(PCL 1.7 REQUIRED COMPONENTS registration)
+find_package(PCL REQUIRED COMPONENTS registration io visualization filters)
 find_package(OpenMP REQUIRED)
 
 set(HEADERS
@@ -60,4 +63,15 @@ install(
 		${PROJECT_BINARY_DIR}/pclomp-config-version.cmake
 	DESTINATION
 		${CMAKE_INSTALL_LIBDIR}/cmake/pclomp
+)
+
+# Add executable
+add_executable(align apps/align.cpp)
+target_link_libraries(align
+	registration
+	${PCL_LIBRARIES}
+	OpenMP::OpenMP_CXX
+)
+target_include_directories(align PRIVATE
+	${PCL_INCLUDE_DIRS}
 )
