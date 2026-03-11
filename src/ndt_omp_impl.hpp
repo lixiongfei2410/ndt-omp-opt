@@ -251,11 +251,15 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 		Eigen::Matrix<double, 6, 1> score_gradient_pt = Eigen::Matrix<double, 6, 1>::Zero();
 		Eigen::Matrix<double, 6, 6> hessian_pt = Eigen::Matrix<double, 6, 6>::Zero();
 
+		// Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
+		// Moved outside the neighborhood loop to avoid redundant calculations
+		x_pt = input_->points[idx];
+		x = Eigen::Vector3d(x_pt.x, x_pt.y, x_pt.z);
+		computePointDerivatives(x, point_gradient_, point_hessian_);
+
 		for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin(); neighborhood_it != neighborhood.end(); neighborhood_it++)
 		{
 			cell = *neighborhood_it;
-			x_pt = input_->points[idx];
-			x = Eigen::Vector3d(x_pt.x, x_pt.y, x_pt.z);
 
 			x_trans = Eigen::Vector3d(x_trans_pt.x, x_trans_pt.y, x_trans_pt.z);
 
@@ -264,8 +268,6 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 			// Uses precomputed covariance for speed.
 			c_inv = cell->getInverseCov();
 
-			// Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
-			computePointDerivatives(x, point_gradient_, point_hessian_);
 			// Update score, gradient and hessian, lines 19-21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
 			score_pt += updateDerivatives(score_gradient_pt, hessian_pt, point_gradient_, point_hessian_, x_trans, c_inv, compute_hessian);
 		}
@@ -566,6 +568,12 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
   for (size_t idx = 0; idx < input_->points.size (); idx++)
   {
     x_trans_pt = trans_cloud.points[idx];
+    x_pt = input_->points[idx];
+    x = Eigen::Vector3d (x_pt.x, x_pt.y, x_pt.z);
+
+    // Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
+    // Moved outside the neighborhood loop to avoid redundant calculations
+    computePointDerivatives (x, point_gradient_, point_hessian_);
 
     // Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
     std::vector<TargetGridLeafConstPtr> neighborhood;
@@ -593,9 +601,6 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
       cell = *neighborhood_it;
 
       {
-        x_pt = input_->points[idx];
-        x = Eigen::Vector3d (x_pt.x, x_pt.y, x_pt.z);
-
         x_trans = Eigen::Vector3d (x_trans_pt.x, x_trans_pt.y, x_trans_pt.z);
 
         // Denorm point, x_k' in Equations 6.12 and 6.13 [Magnusson 2009]
@@ -603,8 +608,6 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
         // Uses precomputed covariance for speed.
         c_inv = cell->getInverseCov ();
 
-        // Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
-        computePointDerivatives (x, point_gradient_, point_hessian_);
         // Update hessian, lines 21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
         updateHessian (hessian, point_gradient_, point_hessian_, x_trans, c_inv);
       }
