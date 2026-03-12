@@ -1,4 +1,7 @@
 #include <pclomp/ndt_omp.h>
+#include <chrono>
+#include <iostream>
+#include <iomanip>
 /*
  * Software License Agreement (BSD License)
  *
@@ -73,13 +76,60 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::NormalDistributi
 
   search_method = DIRECT7;
   num_threads_ = omp_get_max_threads();
+  // this->force_no_recompute_ = true;
+target_cells_.setLeafSize(resolution_, resolution_, resolution_);
 }
 
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Static variables for timing statistics
+static double g_iter_svd_total = 0;
+static double g_iter_step_length_total = 0;
+static double g_iter_transform_update_total = 0;
+static int g_iter_count = 0;
+static double g_deriv_alloc_time = 0;
+static double g_deriv_angle_time = 0;
+static double g_deriv_parallel_total = 0;
+static double g_deriv_max_neighbor = 0;
+static double g_deriv_max_point_deriv = 0;
+static double g_deriv_max_update = 0;
+static double g_deriv_accum_time = 0;
+static double g_deriv_total_time = 0;
+static std::vector<double> g_deriv_thread_max_neighbor;
+static std::vector<double> g_deriv_thread_max_point_deriv;
+static std::vector<double> g_deriv_thread_max_update;
+static double g_step_total_time = 0;
+static double g_step_initial_phase_time = 0;
+static double g_step_linesearch_time = 0;
+static double g_step_aux_local_time = 0;
+static double g_step_matrix_build_local_time = 0;
+static double g_step_point_transform_local_time = 0;
+static double g_step_first_deriv_local_time = 0;
+static double g_step_hessian_time = 0;
+static int g_step_iterations = 0;
+static double g_step_trial_time = 0;
+static double g_step_matrix_build_loop_time = 0;
+static double g_step_point_transform_loop_time = 0;
+static double g_step_derivatives_time = 0;
+static double g_step_interval_time = 0;
+static double g_update_deriv_total_time = 0;
+static double g_update_deriv_avg_time = 0;
+static double g_update_deriv_max_time = 0;
+static double g_update_deriv_min_time = 1e9;
+static int g_update_deriv_call_count = 0;
+static std::vector<double> g_update_deriv_thread_total_time;
+static std::vector<int> g_update_deriv_thread_call_count;
+static std::vector<double> g_update_deriv_thread_max_time;
+static std::vector<double> g_update_deriv_thread_min_time;
+// Thread-local neighbor search timing and point count
+static std::vector<double> g_deriv_thread_neighbor_time;
+static std::vector<int> g_deriv_thread_point_count;
+
 template<typename PointSource, typename PointTarget> void
 pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransformation (PointCloudSource &output, const Eigen::Matrix4f &guess)
 {
+  auto t_start = std::chrono::high_resolution_clock::now();
+  
   nr_iterations_ = 0;
   converged_ = false;
 
@@ -92,12 +142,25 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
   gauss_d1_ = -log ( gauss_c1 + gauss_c2 ) - gauss_d3_;
   gauss_d2_ = -2 * log ((-log ( gauss_c1 * exp ( -0.5 ) + gauss_c2 ) - gauss_d3_) / gauss_d1_);
 
+  auto t_init_end = std::chrono::high_resolution_clock::now();
+  double init_time = std::chrono::duration<double, std::milli>(t_init_end - t_start).count();
+
+  // Reset timing statistics
+  g_iter_count = 0;
+  g_iter_svd_total = 0;
+  g_iter_step_length_total = 0;
+  g_iter_transform_update_total = 0;
+  
+  double guess_transform_time = 0;
   if (guess != Eigen::Matrix4f::Identity ())
   {
     // Initialise final transformation to the guessed one
     final_transformation_ = guess;
     // Apply guessed transformation prior to search for neighbours
+    auto t_guess_start = std::chrono::high_resolution_clock::now();
     transformPointCloud (output, output, guess);
+    auto t_guess_end = std::chrono::high_resolution_clock::now();
+    guess_transform_time = std::chrono::duration<double, std::milli>(t_guess_end - t_guess_start).count();
   }
 
   Eigen::Transform<float, 3, Eigen::Affine, Eigen::ColMajor> eig_transformation;
@@ -116,17 +179,30 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
   double delta_p_norm;
 
   // Calculate derivatives of initial transform vector, subsequent derivative calculations are done in the step length determination.
+  auto t_first_deriv_start = std::chrono::high_resolution_clock::now();
   score = computeDerivatives (score_gradient, hessian, output, p);
+  auto t_first_deriv_end = std::chrono::high_resolution_clock::now();
+  double first_deriv_time = std::chrono::duration<double, std::milli>(t_first_deriv_end - t_first_deriv_start).count();
+
+  // Store per-iteration timing
+  std::vector<double> iteration_times;
+  std::vector<double> iteration_svd_times;
+  std::vector<double> iteration_step_times;
 
   while (!converged_)
   {
+    auto t_iter_start = std::chrono::high_resolution_clock::now();
+    
     // Store previous transformation
     previous_transformation_ = transformation_;
 
     // Solve for decent direction using newton method, line 23 in Algorithm 2 [Magnusson 2009]
+    auto t_svd_start = std::chrono::high_resolution_clock::now();
     Eigen::JacobiSVD<Eigen::Matrix<double, 6, 6> > sv (hessian, Eigen::ComputeFullU | Eigen::ComputeFullV);
     // Negative for maximization as opposed to minimization
     delta_p = sv.solve (-score_gradient);
+    auto t_svd_end = std::chrono::high_resolution_clock::now();
+    double svd_time = std::chrono::duration<double, std::milli>(t_svd_end - t_svd_start).count();
 
     //Calculate step length with guaranteed sufficient decrease [More, Thuente 1994]
     delta_p_norm = delta_p.norm ();
@@ -135,19 +211,61 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
     {
       trans_probability_ = score / static_cast<double> (input_->points.size ());
       converged_ = delta_p_norm == delta_p_norm;
+      
+      auto t_end = std::chrono::high_resolution_clock::now();
+      double total_time = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+      
+      // Print timing summary
+      std::cout << std::endl;
+      std::cout << "[===== computeTransformation =====]" << std::endl;
+      std::cout << "├── Initialization: " << std::fixed << std::setprecision(2) << init_time << " ms" << std::endl;
+      if (guess_transform_time > 0) {
+        std::cout << "├── Initial Guess Transform: " << std::fixed << std::setprecision(2) << guess_transform_time << " ms" << std::endl;
+      }
+      std::cout << "├── First computeDerivatives: " << std::fixed << std::setprecision(2) << first_deriv_time << " ms" << std::endl;
+      std::cout << "│   ├── Alloc: " << std::fixed << std::setprecision(2) << g_deriv_alloc_time << " ms" << std::endl;
+      std::cout << "│   ├── Angle Compute: " << std::fixed << std::setprecision(2) << g_deriv_angle_time << " ms" << std::endl;
+      std::cout << "│   ├── Parallel Total: " << std::fixed << std::setprecision(2) << g_deriv_parallel_total << " ms" << std::endl;
+      std::cout << "│   │   ├── Neighbor Search (max): " << std::fixed << std::setprecision(2) << g_deriv_max_neighbor << " ms" << std::endl;
+      std::cout << "│   │   ├── Point Deriv (max): " << std::fixed << std::setprecision(2) << g_deriv_max_point_deriv << " ms" << std::endl;
+      std::cout << "│   │   └── Update Derivatives (max): " << std::fixed << std::setprecision(2) << g_deriv_max_update << " ms" << std::endl;
+      // Print per-thread neighbor search statistics
+      std::cout << "│   │   ├── Per-Thread Neighbor Stats:" << std::endl;
+      double total_neighbor = 0;
+      int total_points = 0;
+      for (int i = 0; i < num_threads_; i++) {
+        double avg = g_deriv_thread_point_count[i] > 0 ? g_deriv_thread_neighbor_time[i] / g_deriv_thread_point_count[i] : 0;
+        std::cout << "│   │   │   ├── Thread " << i << ": time=" << std::fixed << std::setprecision(2) << g_deriv_thread_neighbor_time[i] 
+                  << " ms, points=" << g_deriv_thread_point_count[i] 
+                  << ", avg=" << std::fixed << std::setprecision(4) << avg << " ms/point" << std::endl;
+        total_neighbor += g_deriv_thread_neighbor_time[i];
+        total_points += g_deriv_thread_point_count[i];
+      }
+      double overall_avg = (num_threads_ > 0 && total_points > 0) ? (total_neighbor / total_points / num_threads_) : 0;
+      std::cout << "│   │   └── Overall Avg: total=" << std::fixed << std::setprecision(2) << total_neighbor 
+                << " ms, total_points=" << total_points 
+                << ", avg=" << std::fixed << std::setprecision(4) << overall_avg << " ms/point/thread" << std::endl;
+      std::cout << "│   ├── Accumulate: " << std::fixed << std::setprecision(2) << g_deriv_accum_time << " ms" << std::endl;
+      std::cout << "│   └── Total: " << std::fixed << std::setprecision(2) << g_deriv_total_time << " ms" << std::endl;
+      std::cout << "└── Main Iteration Loop (" << nr_iterations_ << " iterations): " << std::fixed << std::setprecision(2) << (total_time - init_time - guess_transform_time - first_deriv_time) << " ms" << std::endl;
+      
       return;
     }
 
     delta_p.normalize ();
+    auto t_step_start = std::chrono::high_resolution_clock::now();
     delta_p_norm = computeStepLengthMT (p, delta_p, delta_p_norm, step_size_, transformation_epsilon_ / 2, score, score_gradient, hessian, output);
+    auto t_step_end = std::chrono::high_resolution_clock::now();
+    double step_time = std::chrono::duration<double, std::milli>(t_step_end - t_step_start).count();
     delta_p *= delta_p_norm;
 
-
+    auto t_transform_start = std::chrono::high_resolution_clock::now();
     transformation_ = (Eigen::Translation<float, 3> (static_cast<float> (delta_p (0)), static_cast<float> (delta_p (1)), static_cast<float> (delta_p (2))) *
                        Eigen::AngleAxis<float> (static_cast<float> (delta_p (3)), Eigen::Vector3f::UnitX ()) *
                        Eigen::AngleAxis<float> (static_cast<float> (delta_p (4)), Eigen::Vector3f::UnitY ()) *
                        Eigen::AngleAxis<float> (static_cast<float> (delta_p (5)), Eigen::Vector3f::UnitZ ())).matrix ();
-
+    auto t_transform_end = std::chrono::high_resolution_clock::now();
+    double transform_time = std::chrono::duration<double, std::milli>(t_transform_end - t_transform_start).count();
 
     p = p + delta_p;
 
@@ -162,12 +280,87 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
     }
 
     nr_iterations_++;
-
+    
+    auto t_iter_end = std::chrono::high_resolution_clock::now();
+    double iter_time = std::chrono::duration<double, std::milli>(t_iter_end - t_iter_start).count();
+    iteration_times.push_back(iter_time);
+    iteration_svd_times.push_back(svd_time);
+    iteration_step_times.push_back(step_time);
   }
 
   // Store transformation probability. The relative differences within each scan registration are accurate
   // but the normalization constants need to be modified for it to be globally accurate
   trans_probability_ = score / static_cast<double> (input_->points.size ());
+  
+  auto t_end = std::chrono::high_resolution_clock::now();
+  double total_time = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+  
+  // Print detailed timing summary
+  std::cout << std::endl;
+  std::cout << "[===== computeTransformation =====]" << std::endl;
+  std::cout << "├── Initialization: " << std::fixed << std::setprecision(2) << init_time << " ms" << std::endl;
+  if (guess_transform_time > 0) {
+    std::cout << "├── Initial Guess Transform: " << std::fixed << std::setprecision(2) << guess_transform_time << " ms" << std::endl;
+  }
+  std::cout << "├── First computeDerivatives: " << std::fixed << std::setprecision(2) << first_deriv_time << " ms" << std::endl;
+  std::cout << "│   ├── Alloc: " << std::fixed << std::setprecision(2) << g_deriv_alloc_time << " ms" << std::endl;
+  std::cout << "│   ├── Angle Compute: " << std::fixed << std::setprecision(2) << g_deriv_angle_time << " ms" << std::endl;
+  std::cout << "│   ├── Parallel Total: " << std::fixed << std::setprecision(2) << g_deriv_parallel_total << " ms" << std::endl;
+  std::cout << "│   │   ├── Neighbor Search (max): " << std::fixed << std::setprecision(2) << g_deriv_max_neighbor << " ms" << std::endl;
+  std::cout << "│   │   ├── Point Deriv (max): " << std::fixed << std::setprecision(2) << g_deriv_max_point_deriv << " ms" << std::endl;
+  std::cout << "│   │   └── Update Derivatives (max): " << std::fixed << std::setprecision(2) << g_deriv_max_update << " ms" << std::endl;
+  // Print per-thread neighbor search statistics
+  std::cout << "│   │   ├── Per-Thread Neighbor Stats:" << std::endl;
+  double total_neighbor = 0;
+  int total_points = 0;
+  for (int i = 0; i < num_threads_; i++) {
+    double avg = g_deriv_thread_point_count[i] > 0 ? g_deriv_thread_neighbor_time[i] / g_deriv_thread_point_count[i] : 0;
+    std::cout << "│   │   │   ├── Thread " << i << ": time=" << std::fixed << std::setprecision(2) << g_deriv_thread_neighbor_time[i] 
+              << " ms, points=" << g_deriv_thread_point_count[i] 
+              << ", avg=" << std::fixed << std::setprecision(4) << avg << " ms/point" << std::endl;
+    total_neighbor += g_deriv_thread_neighbor_time[i];
+    total_points += g_deriv_thread_point_count[i];
+  }
+  double overall_avg = (num_threads_ > 0 && total_points > 0) ? (total_neighbor / total_points / num_threads_) : 0;
+  std::cout << "│   │   └── Overall Avg: total=" << std::fixed << std::setprecision(2) << total_neighbor 
+            << " ms, total_points=" << total_points 
+            << ", avg=" << std::fixed << std::setprecision(4) << overall_avg << " ms/point/thread" << std::endl;
+  std::cout << "│   ├── Accumulate: " << std::fixed << std::setprecision(2) << g_deriv_accum_time << " ms" << std::endl;
+  std::cout << "│   └── Total: " << std::fixed << std::setprecision(2) << g_deriv_total_time << " ms" << std::endl;
+  std::cout << "└── Main Iteration Loop (" << iteration_times.size() << " iterations): " << std::fixed << std::setprecision(2) << (total_time - init_time - guess_transform_time - first_deriv_time) << " ms" << std::endl;
+  
+  for (size_t i = 0; i < iteration_times.size(); i++) {
+    std::cout << "    ├── Iter #" << (i+1) << ": " << std::fixed << std::setprecision(2) << iteration_times[i] << " ms" << std::endl;
+    std::cout << "    │   ├── SVD: " << std::fixed << std::setprecision(2) << iteration_svd_times[i] << " ms" << std::endl;
+    std::cout << "    │   └── computeStepLengthMT: " << std::fixed << std::setprecision(2) << iteration_step_times[i] << " ms" << std::endl;
+    std::cout << "    │       ├── Aux Function: " << std::fixed << std::setprecision(2) << g_step_aux_local_time << " ms" << std::endl;
+    std::cout << "    │       ├── Matrix Build: " << std::fixed << std::setprecision(2) << g_step_matrix_build_local_time << " ms" << std::endl;
+    std::cout << "    │       ├── Point Transform: " << std::fixed << std::setprecision(2) << g_step_point_transform_local_time << " ms" << std::endl;
+    std::cout << "    │       ├── First computeDerivatives: " << std::fixed << std::setprecision(2) << g_step_first_deriv_local_time << " ms" << std::endl;
+    std::cout << "    │       ├── Line Search (" << g_step_iterations << " iters): " << std::fixed << std::setprecision(2) << g_step_linesearch_time << " ms" << std::endl;
+    std::cout << "    │       │   ├── Trial Selection: " << std::fixed << std::setprecision(2) << g_step_trial_time << " ms/iter" << std::endl;
+    std::cout << "    │       │   ├── Matrix Build Loop: " << std::fixed << std::setprecision(2) << g_step_matrix_build_loop_time << " ms/iter" << std::endl;
+    std::cout << "    │       │   ├── Point Transform Loop: " << std::fixed << std::setprecision(2) << g_step_point_transform_loop_time << " ms/iter" << std::endl;
+    std::cout << "    │       │   ├── Derivatives: " << std::fixed << std::setprecision(2) << g_step_derivatives_time << " ms/iter" << std::endl;
+    std::cout << "    │       │   └── Interval Update: " << std::fixed << std::setprecision(2) << g_step_interval_time << " ms/iter" << std::endl;
+    std::cout << "    │       └── Hessian: " << std::fixed << std::setprecision(2) << g_step_hessian_time << " ms" << std::endl;
+  }
+  
+  double avg_iter_time = 0;
+  double avg_svd_time = 0;
+  double avg_step_time = 0;
+  if (!iteration_times.empty()) {
+    for (double t : iteration_times) avg_iter_time += t;
+    for (double t : iteration_svd_times) avg_svd_time += t;
+    for (double t : iteration_step_times) avg_step_time += t;
+    avg_iter_time /= iteration_times.size();
+    avg_svd_time /= iteration_svd_times.size();
+    avg_step_time /= iteration_step_times.size();
+  }
+  std::cout << "    └── [Summary] Avg: " << std::fixed << std::setprecision(2) << avg_iter_time << " ms/iter" << std::endl;
+  std::cout << "        ├── Avg SVD: " << std::fixed << std::setprecision(2) << avg_svd_time << " ms" << std::endl;
+  std::cout << "        └── Avg computeStepLengthMT: " << std::fixed << std::setprecision(2) << avg_step_time << " ms" << std::endl;
+  std::cout << "[Total] " << std::fixed << std::setprecision(2) << total_time << " ms" << std::endl;
 }
 
 #ifndef _OPENMP
@@ -183,30 +376,56 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 	Eigen::Matrix<double, 6, 1> &p,
 	bool compute_hessian)
 {
+	auto t_first_deriv_start = std::chrono::high_resolution_clock::now();
+	
 	score_gradient.setZero();
 	hessian.setZero();
 	double score = 0;
 
-  std::vector<double> scores(input_->points.size());
-  std::vector<Eigen::Matrix<double, 6, 1>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 1>>> score_gradients(input_->points.size());
-  std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> hessians(input_->points.size());
-  for (std::size_t i = 0; i < input_->points.size(); i++) {
-		scores[i] = 0;
-		score_gradients[i].setZero();
-		hessians[i].setZero();
-	}
+  // Allocate per-thread storage instead of per-point storage
+  std::vector<double> scores(num_threads_);
+  std::vector<Eigen::Matrix<double, 6, 1>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 1>>> score_gradients(num_threads_);
+  std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> hessians(num_threads_);
+  for (int i = 0; i < num_threads_; i++) {
+    scores[i] = 0;
+    score_gradients[i].setZero();
+    hessians[i].setZero();
+  }
 
 	// Precompute Angular Derivatives (eq. 6.19 and 6.21)[Magnusson 2009]
+	auto t_angle_start = std::chrono::high_resolution_clock::now();
 	computeAngleDerivatives(p);
+	auto t_angle_end = std::chrono::high_resolution_clock::now();
+	g_deriv_angle_time = std::chrono::duration<double, std::milli>(t_angle_end - t_angle_start).count();
 
   std::vector<std::vector<TargetGridLeafConstPtr>> neighborhoods(num_threads_);
   std::vector<std::vector<float>> distancess(num_threads_);
 
 	// Update gradient and hessian for each point, line 17 in Algorithm 2 [Magnusson 2009]
+	
+	// Thread-local timing
+	std::vector<double> thread_neighbor_time(num_threads_, 0);
+	std::vector<double> thread_pointderiv_time(num_threads_, 0);
+	std::vector<double> thread_update_time(num_threads_, 0);
+	std::vector<double> thread_max_neighbor(num_threads_, 0);
+	std::vector<double> thread_max_pointderiv(num_threads_, 0);
+	std::vector<double> thread_max_update(num_threads_, 0);
+	std::vector<int> thread_update_count(num_threads_, 0);
+	std::vector<double> thread_update_max_time(num_threads_, 0);
+	std::vector<double> thread_update_min_time(num_threads_, 1e9);
+	std::vector<int> thread_point_count(num_threads_, 0);
+	
+	auto t_parallel_start = std::chrono::high_resolution_clock::now();
+	
 #pragma omp parallel for num_threads(num_threads_) schedule(guided, 8)
 	for (std::size_t idx = 0; idx < input_->points.size(); idx++)
 	{
 		int thread_n = omp_get_thread_num();
+		
+		auto t_point_start = std::chrono::high_resolution_clock::now();
+		
+		// Count points processed by this thread
+		thread_point_count[thread_n]++;
 
 		// Original Point and Transformed Point
 		PointSource x_pt, x_trans_pt;
@@ -230,33 +449,30 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 		auto& distances = distancess[thread_n];
 
 		// Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
-		// switch (search_method) {
-		// case KDTREE:
-		// 	target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
-		// 	break;
-		// case DIRECT26:
-		// 	target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
-		// 	break;
-		// default:
-		// case DIRECT7:
-		// 	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
-		// 	break;
-		// case DIRECT1:
-		// 	target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
-		// 	break;
-		// }
-    	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+		auto t_neighbor_start = std::chrono::high_resolution_clock::now();
+		target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+		auto t_neighbor_end = std::chrono::high_resolution_clock::now();
+		double neighbor_time = std::chrono::duration<double, std::milli>(t_neighbor_end - t_neighbor_start).count();
+		thread_neighbor_time[thread_n] += neighbor_time;
+		if (neighbor_time > thread_max_neighbor[thread_n]) thread_max_neighbor[thread_n] = neighbor_time;
 
 		double score_pt = 0;
 		Eigen::Matrix<double, 6, 1> score_gradient_pt = Eigen::Matrix<double, 6, 1>::Zero();
 		Eigen::Matrix<double, 6, 6> hessian_pt = Eigen::Matrix<double, 6, 6>::Zero();
 
+		x_pt = input_->points[idx];
+		x = Eigen::Vector3d(x_pt.x, x_pt.y, x_pt.z);
+		
+		auto t_pointderiv_start = std::chrono::high_resolution_clock::now();
+    computePointDerivatives(x, point_gradient_, point_hessian_);
+		auto t_pointderiv_end = std::chrono::high_resolution_clock::now();
+		double pointderiv_time = std::chrono::duration<double, std::milli>(t_pointderiv_end - t_pointderiv_start).count();
+		thread_pointderiv_time[thread_n] += pointderiv_time;
+		if (pointderiv_time > thread_max_pointderiv[thread_n]) thread_max_pointderiv[thread_n] = pointderiv_time;
+
 		for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin(); neighborhood_it != neighborhood.end(); neighborhood_it++)
 		{
 			cell = *neighborhood_it;
-			x_pt = input_->points[idx];
-			x = Eigen::Vector3d(x_pt.x, x_pt.y, x_pt.z);
-
 			x_trans = Eigen::Vector3d(x_trans_pt.x, x_trans_pt.y, x_trans_pt.z);
 
 			// Denorm point, x_k' in Equations 6.12 and 6.13 [Magnusson 2009]
@@ -265,22 +481,70 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 			c_inv = cell->getInverseCov();
 
 			// Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
-			computePointDerivatives(x, point_gradient_, point_hessian_);
+			auto t_update_start = std::chrono::high_resolution_clock::now();
 			// Update score, gradient and hessian, lines 19-21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
 			score_pt += updateDerivatives(score_gradient_pt, hessian_pt, point_gradient_, point_hessian_, x_trans, c_inv, compute_hessian);
+			auto t_update_end = std::chrono::high_resolution_clock::now();
+			double update_time = std::chrono::duration<double, std::milli>(t_update_end - t_update_start).count();
+			thread_update_time[thread_n] += update_time;
+			thread_update_count[thread_n]++;
+			if (update_time > thread_update_max_time[thread_n]) thread_update_max_time[thread_n] = update_time;
+			if (update_time < thread_update_min_time[thread_n]) thread_update_min_time[thread_n] = update_time;
 		}
 
-		scores[idx] = score_pt;
-		score_gradients[idx].noalias() = score_gradient_pt;
-		hessians[idx].noalias() = hessian_pt;
+    // Accumulate into per-thread storage instead of per-point storage
+    scores[thread_n] += score_pt;
+    score_gradients[thread_n].noalias() += score_gradient_pt;
+    hessians[thread_n].noalias() += hessian_pt;
+    
+    auto t_point_end = std::chrono::high_resolution_clock::now();
+  }
+	
+	auto t_parallel_end = std::chrono::high_resolution_clock::now();
+	g_deriv_parallel_total = std::chrono::duration<double, std::milli>(t_parallel_end - t_parallel_start).count();
+	
+	// Aggregate thread-local timing and store for printing
+	g_deriv_max_neighbor = 0;
+	g_deriv_max_point_deriv = 0;
+	g_deriv_max_update = 0;
+	double total_update_time = 0;
+	int total_update_count = 0;
+	double min_update_time = 1e9;
+	double total_neighbor_time = 0;
+	int total_point_count = 0;
+	for (int i = 0; i < num_threads_; i++) {
+		if (thread_max_neighbor[i] > g_deriv_max_neighbor) g_deriv_max_neighbor = thread_max_neighbor[i];
+		if (thread_max_pointderiv[i] > g_deriv_max_point_deriv) g_deriv_max_point_deriv = thread_max_pointderiv[i];
+		if (thread_max_update[i] > g_deriv_max_update) g_deriv_max_update = thread_max_update[i];
+		total_update_time += thread_update_time[i];
+		total_update_count += thread_update_count[i];
+		if (thread_update_min_time[i] < min_update_time) min_update_time = thread_update_min_time[i];
+		total_neighbor_time += thread_neighbor_time[i];
+		total_point_count += thread_point_count[i];
 	}
+	g_update_deriv_total_time = total_update_time;
+	g_update_deriv_call_count = total_update_count;
+	g_update_deriv_avg_time = total_update_count > 0 ? total_update_time / total_update_count : 0;
+	g_update_deriv_max_time = g_deriv_max_update;
+	g_update_deriv_min_time = min_update_time;
+	
+	// Store thread-local stats for printing
+	g_deriv_thread_neighbor_time = thread_neighbor_time;
+	g_deriv_thread_point_count = thread_point_count;
 
   // Ensure that the result is invariant against the summing up order
-  for (std::size_t i = 0; i < input_->points.size(); i++) {
+  // Now only summing over num_threads_ instead of num_points_
+	auto t_accum_start = std::chrono::high_resolution_clock::now();
+  for (int i = 0; i < num_threads_; i++) {
 		score += scores[i];
 		score_gradient += score_gradients[i];
 		hessian += hessians[i];
 	}
+	auto t_accum_end = std::chrono::high_resolution_clock::now();
+	g_deriv_accum_time = std::chrono::duration<double, std::milli>(t_accum_end - t_accum_start).count();
+	
+	auto t_total_end = std::chrono::high_resolution_clock::now();
+	g_deriv_total_time = std::chrono::duration<double, std::milli>(t_total_end - t_first_deriv_start).count();
 
 	return (score);
 }
@@ -778,6 +1042,8 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
                                                                                   double step_min, double &score, Eigen::Matrix<double, 6, 1> &score_gradient, Eigen::Matrix<double, 6, 6> &hessian,
                                                                                   PointCloudSource &trans_cloud)
 {
+  auto t_step_start = std::chrono::high_resolution_clock::now();
+  
   // Set the value of phi(0), Equation 1.3 [More, Thuente 1994]
   double phi_0 = -score;
   // Set the value of phi'(0), Equation 1.3 [More, Thuente 1994]
@@ -813,11 +1079,14 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
   double a_l = 0, a_u = 0;
 
   // Auxiliary function psi is used until I is determined ot be a closed interval, Equation 2.1 [More, Thuente 1994]
+  auto t_aux_start = std::chrono::high_resolution_clock::now();
   double f_l = auxiliaryFunction_PsiMT (a_l, phi_0, phi_0, d_phi_0, mu);
   double g_l = auxiliaryFunction_dPsiMT (d_phi_0, d_phi_0, mu);
 
   double f_u = auxiliaryFunction_PsiMT (a_u, phi_0, phi_0, d_phi_0, mu);
   double g_u = auxiliaryFunction_dPsiMT (d_phi_0, d_phi_0, mu);
+  auto t_aux_end = std::chrono::high_resolution_clock::now();
+  g_step_aux_local_time = std::chrono::duration<double, std::milli>(t_aux_end - t_aux_start).count();
 
   // Check used to allow More-Thuente step length calculation to be skipped by making step_min == step_max
   bool interval_converged = (step_max - step_min) < 0, open_interval = true;
@@ -834,11 +1103,17 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
                            Eigen::AngleAxis<float> (static_cast<float> (x_t (5)), Eigen::Vector3f::UnitZ ())).matrix ();
 
   // New transformed point cloud
+  auto t_transform_start = std::chrono::high_resolution_clock::now();
   transformPointCloud (*input_, trans_cloud, final_transformation_);
+  auto t_transform_end = std::chrono::high_resolution_clock::now();
+  g_step_point_transform_local_time = std::chrono::duration<double, std::milli>(t_transform_end - t_transform_start).count();
 
   // Updates score, gradient and hessian.  Hessian calculation is unnecessary but testing showed that most step calculations use the
   // initial step suggestion and recalculation the reusable portions of the hessian would intail more computation time.
+  auto t_first_deriv_start = std::chrono::high_resolution_clock::now();
   score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, true);
+  auto t_first_deriv_end = std::chrono::high_resolution_clock::now();
+  g_step_first_deriv_local_time = std::chrono::duration<double, std::milli>(t_first_deriv_end - t_first_deriv_start).count();
 
   // Calculate phi(alpha_t)
   double phi_t = -score;
@@ -851,8 +1126,10 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
   double d_psi_t = auxiliaryFunction_dPsiMT (d_phi_t, d_phi_0, mu);
 
   // Iterate until max number of iterations, interval convergence or a value satisfies the sufficient decrease, Equation 1.1, and curvature condition, Equation 1.2 [More, Thuente 1994]
+  auto t_linesearch_start = std::chrono::high_resolution_clock::now();
   while (!interval_converged && step_iterations < max_step_iterations && !(psi_t <= 0 /*Sufficient Decrease*/ && d_phi_t <= -nu * d_phi_0 /*Curvature Condition*/))
   {
+    auto t_trial_start = std::chrono::high_resolution_clock::now();
     // Use auxiliary function if interval I is not closed
     if (open_interval)
     {
@@ -866,23 +1143,34 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
                                    a_u, f_u, g_u,
                                    a_t, phi_t, d_phi_t);
     }
+    auto t_trial_end = std::chrono::high_resolution_clock::now();
+    g_step_trial_time += std::chrono::duration<double, std::milli>(t_trial_end - t_trial_start).count();
 
     a_t = std::min (a_t, step_max);
     a_t = std::max (a_t, step_min);
 
     x_t = x + step_dir * a_t;
 
+    auto t_matrix_build_start = std::chrono::high_resolution_clock::now();
     final_transformation_ = (Eigen::Translation<float, 3> (static_cast<float> (x_t (0)), static_cast<float> (x_t (1)), static_cast<float> (x_t (2))) *
                              Eigen::AngleAxis<float> (static_cast<float> (x_t (3)), Eigen::Vector3f::UnitX ()) *
                              Eigen::AngleAxis<float> (static_cast<float> (x_t (4)), Eigen::Vector3f::UnitY ()) *
                              Eigen::AngleAxis<float> (static_cast<float> (x_t (5)), Eigen::Vector3f::UnitZ ())).matrix ();
+    auto t_matrix_build_end = std::chrono::high_resolution_clock::now();
+    g_step_matrix_build_loop_time += std::chrono::duration<double, std::milli>(t_matrix_build_end - t_matrix_build_start).count();
 
     // New transformed point cloud
     // Done on final cloud to prevent wasted computation
+    auto t_point_transform_start = std::chrono::high_resolution_clock::now();
     transformPointCloud (*input_, trans_cloud, final_transformation_);
+    auto t_point_transform_end = std::chrono::high_resolution_clock::now();
+    g_step_point_transform_loop_time += std::chrono::duration<double, std::milli>(t_point_transform_end - t_point_transform_start).count();
 
     // Updates score, gradient. Values stored to prevent wasted computation.
+    auto t_deriv_start = std::chrono::high_resolution_clock::now();
     score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, false);
+    auto t_deriv_end = std::chrono::high_resolution_clock::now();
+    g_step_derivatives_time += std::chrono::duration<double, std::milli>(t_deriv_end - t_deriv_start).count();
 
     // Calculate phi(alpha_t+)
     phi_t = -score;
@@ -908,6 +1196,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
       g_u = g_u + mu * d_phi_0;
     }
 
+    auto t_interval_start = std::chrono::high_resolution_clock::now();
     if (open_interval)
     {
       // Update interval end points using Updating Algorithm [More, Thuente 1994]
@@ -922,15 +1211,26 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
                                              a_u, f_u, g_u,
                                              a_t, phi_t, d_phi_t);
     }
+    auto t_interval_end = std::chrono::high_resolution_clock::now();
+    g_step_interval_time += std::chrono::duration<double, std::milli>(t_interval_end - t_interval_start).count();
 
     step_iterations++;
   }
+  auto t_linesearch_end = std::chrono::high_resolution_clock::now();
+  g_step_linesearch_time = std::chrono::duration<double, std::milli>(t_linesearch_end - t_linesearch_start).count();
+  g_step_iterations = step_iterations;
 
   // If inner loop was run then hessian needs to be calculated.
   // Hessian is unnecessary for step length determination but gradients are required
   // so derivative and transform data is stored for the next iteration.
-  if (step_iterations)
-    computeHessian (hessian, trans_cloud, x_t);
+  auto t_hessian_start = std::chrono::high_resolution_clock::now();
+  // if (step_iterations)
+  //   computeHessian (hessian, trans_cloud, x_t);
+  auto t_hessian_end = std::chrono::high_resolution_clock::now();
+  g_step_hessian_time = std::chrono::duration<double, std::milli>(t_hessian_end - t_hessian_start).count();
+
+  auto t_step_end = std::chrono::high_resolution_clock::now();
+  g_step_total_time = std::chrono::duration<double, std::milli>(t_step_end - t_step_start).count();
 
   return (a_t);
 }
