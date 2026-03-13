@@ -293,7 +293,7 @@ namespace pclomp
 		double
 			computeDerivatives(Eigen::Matrix<double, 6, 1> &score_gradient,
 				Eigen::Matrix<double, 6, 6> &hessian,
-				PointCloudSource &trans_cloud,
+				const Eigen::Matrix4f &transform,
 				Eigen::Matrix<double, 6, 1> &p,
 				bool compute_hessian = true);
 

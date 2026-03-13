@@ -138,7 +138,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
 
   // Calculate derivatives of initial transform vector, subsequent derivative calculations are done in the step length determination.
   auto t_first_deriv_start = std::chrono::high_resolution_clock::now();
-  score = computeDerivatives (score_gradient, hessian, output, p);
+  score = computeDerivatives (score_gradient, hessian, final_transformation_, p);
   auto t_first_deriv_end = std::chrono::high_resolution_clock::now();
   stats_.first_deriv_time = std::chrono::duration<double, std::milli>(t_first_deriv_end - t_first_deriv_start).count();
 
@@ -334,9 +334,10 @@ int omp_get_thread_num() { return 0; }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template<typename PointSource, typename PointTarget> double
-pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivatives(Eigen::Matrix<double, 6, 1> &score_gradient,
+pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivatives(
+	Eigen::Matrix<double, 6, 1> &score_gradient,
 	Eigen::Matrix<double, 6, 6> &hessian,
-	PointCloudSource &trans_cloud,
+	const Eigen::Matrix4f &transform,
 	Eigen::Matrix<double, 6, 1> &p,
 	bool compute_hessian)
 {
@@ -401,7 +402,13 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 		point_gradient_.block<3, 3>(0, 0).setIdentity();
 		point_hessian_.setZero();
 
-		x_trans_pt = trans_cloud.points[idx];
+		x_pt = input_->points[idx];
+		// Transform point on-the-fly to avoid memory bandwidth usage of full cloud transform
+		Eigen::Vector4f pt_src(x_pt.x, x_pt.y, x_pt.z, 1.0f);
+		Eigen::Vector4f pt_trans = transform * pt_src;
+		x_trans_pt.x = pt_trans[0];
+		x_trans_pt.y = pt_trans[1];
+		x_trans_pt.z = pt_trans[2];
 
 		auto& neighborhood = tls_neighborhoods_[thread_n];
 
@@ -417,7 +424,6 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 		Eigen::Matrix<double, 6, 1> score_gradient_pt = Eigen::Matrix<double, 6, 1>::Zero();
 		Eigen::Matrix<double, 6, 6> hessian_pt = Eigen::Matrix<double, 6, 6>::Zero();
 
-		x_pt = input_->points[idx];
 		x = Eigen::Vector3d(x_pt.x, x_pt.y, x_pt.z);
 		
 		auto t_pointderiv_start = std::chrono::high_resolution_clock::now();
@@ -1214,16 +1220,12 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
                            Eigen::AngleAxis<float> (static_cast<float> (x_t (4)), Eigen::Vector3f::UnitY ()) *
                            Eigen::AngleAxis<float> (static_cast<float> (x_t (5)), Eigen::Vector3f::UnitZ ())).matrix ();
 
-  // New transformed point cloud
-  auto t_transform_start = std::chrono::high_resolution_clock::now();
-  transformPointCloud (*input_, trans_cloud, final_transformation_);
-  auto t_transform_end = std::chrono::high_resolution_clock::now();
-  stats_.step_point_transform_local_time = std::chrono::duration<double, std::milli>(t_transform_end - t_transform_start).count();
+  // On-the-fly transform inside computeDerivatives saves memory bandwidth
 
   // Updates score, gradient and hessian.  Hessian calculation is unnecessary but testing showed that most step calculations use the
   // initial step suggestion and recalculation the reusable portions of the hessian would intail more computation time.
   auto t_first_deriv_start = std::chrono::high_resolution_clock::now();
-  score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, true);
+  score = computeDerivatives (score_gradient, hessian, final_transformation_, x_t, true);
   auto t_first_deriv_end = std::chrono::high_resolution_clock::now();
   stats_.step_first_deriv_local_time = std::chrono::duration<double, std::milli>(t_first_deriv_end - t_first_deriv_start).count();
 
@@ -1271,17 +1273,12 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
     auto t_matrix_build_end = std::chrono::high_resolution_clock::now();
     stats_.step_matrix_build_loop_time += std::chrono::duration<double, std::milli>(t_matrix_build_end - t_matrix_build_start).count();
 
-    // New transformed point cloud
-    // Done on final cloud to prevent wasted computation
-    auto t_point_transform_start = std::chrono::high_resolution_clock::now();
-    transformPointCloud (*input_, trans_cloud, final_transformation_);
-    auto t_point_transform_end = std::chrono::high_resolution_clock::now();
-    stats_.step_point_transform_loop_time += std::chrono::duration<double, std::milli>(t_point_transform_end - t_point_transform_start).count();
+    // On-the-fly transform inside computeDerivatives saves memory bandwidth
 
     // Updates score, gradient. Values stored to prevent wasted computation.
     // Compute Hessian here to avoid re-computing neighbors later if step is accepted
     auto t_deriv_start = std::chrono::high_resolution_clock::now();
-    score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, true);
+    score = computeDerivatives (score_gradient, hessian, final_transformation_, x_t, true);
     auto t_deriv_end = std::chrono::high_resolution_clock::now();
     stats_.step_derivatives_time += std::chrono::duration<double, std::milli>(t_deriv_end - t_deriv_start).count();
 
@@ -1338,6 +1335,12 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
 
   auto t_step_end = std::chrono::high_resolution_clock::now();
   stats_.step_total_time = std::chrono::duration<double, std::milli>(t_step_end - t_step_start).count();
+
+  // Transform the cloud once at the end so the caller gets the correct updated cloud
+  auto t_transform_start = std::chrono::high_resolution_clock::now();
+  transformPointCloud (*input_, trans_cloud, final_transformation_);
+  auto t_transform_end = std::chrono::high_resolution_clock::now();
+  stats_.step_point_transform_local_time += std::chrono::duration<double, std::milli>(t_transform_end - t_transform_start).count();
 
   return (a_t);
 }

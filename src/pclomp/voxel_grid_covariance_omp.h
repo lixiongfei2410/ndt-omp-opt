@@ -197,7 +197,7 @@ namespace pclomp
       /** \brief Const pointer to VoxelGridCovariance leaf structure */
       typedef const Leaf* LeafConstPtr;
 
-    typedef std::map<size_t, Leaf> Map;
+    typedef std::unordered_map<size_t, Leaf> Map;
 
     public:
 
