@@ -178,6 +178,12 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
   double score = 0;
   double delta_p_norm;
 
+  // Initialize Thread-local storage
+  tls_scores_.resize(num_threads_);
+  tls_score_gradients_.resize(num_threads_);
+  tls_hessians_.resize(num_threads_);
+  tls_neighborhoods_.resize(num_threads_);
+
   // Calculate derivatives of initial transform vector, subsequent derivative calculations are done in the step length determination.
   auto t_first_deriv_start = std::chrono::high_resolution_clock::now();
   score = computeDerivatives (score_gradient, hessian, output, p);
@@ -382,14 +388,11 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 	hessian.setZero();
 	double score = 0;
 
-  // Allocate per-thread storage instead of per-point storage
-  std::vector<double> scores(num_threads_);
-  std::vector<Eigen::Matrix<double, 6, 1>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 1>>> score_gradients(num_threads_);
-  std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> hessians(num_threads_);
+  // Reset TLS data
+  std::fill(tls_scores_.begin(), tls_scores_.end(), 0.0);
   for (int i = 0; i < num_threads_; i++) {
-    scores[i] = 0;
-    score_gradients[i].setZero();
-    hessians[i].setZero();
+    tls_score_gradients_[i].setZero();
+    tls_hessians_[i].setZero();
   }
 
 	// Precompute Angular Derivatives (eq. 6.19 and 6.21)[Magnusson 2009]
@@ -397,9 +400,6 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 	computeAngleDerivatives(p);
 	auto t_angle_end = std::chrono::high_resolution_clock::now();
 	g_deriv_angle_time = std::chrono::duration<double, std::milli>(t_angle_end - t_angle_start).count();
-
-  std::vector<std::vector<TargetGridLeafConstPtr>> neighborhoods(num_threads_);
-  std::vector<std::vector<float>> distancess(num_threads_);
 
 	// Update gradient and hessian for each point, line 17 in Algorithm 2 [Magnusson 2009]
 	
@@ -445,8 +445,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 
 		x_trans_pt = trans_cloud.points[idx];
 
-		auto& neighborhood = neighborhoods[thread_n];
-		auto& distances = distancess[thread_n];
+		auto& neighborhood = tls_neighborhoods_[thread_n];
 
 		// Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
 		auto t_neighbor_start = std::chrono::high_resolution_clock::now();
@@ -493,9 +492,9 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 		}
 
     // Accumulate into per-thread storage instead of per-point storage
-    scores[thread_n] += score_pt;
-    score_gradients[thread_n].noalias() += score_gradient_pt;
-    hessians[thread_n].noalias() += hessian_pt;
+    tls_scores_[thread_n] += score_pt;
+    tls_score_gradients_[thread_n].noalias() += score_gradient_pt;
+    tls_hessians_[thread_n].noalias() += hessian_pt;
     
     auto t_point_end = std::chrono::high_resolution_clock::now();
   }
@@ -536,9 +535,9 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
   // Now only summing over num_threads_ instead of num_points_
 	auto t_accum_start = std::chrono::high_resolution_clock::now();
   for (int i = 0; i < num_threads_; i++) {
-		score += scores[i];
-		score_gradient += score_gradients[i];
-		hessian += hessians[i];
+		score += tls_scores_[i];
+		score_gradient += tls_score_gradients_[i];
+		hessian += tls_hessians_[i];
 	}
 	auto t_accum_end = std::chrono::high_resolution_clock::now();
 	g_deriv_accum_time = std::chrono::duration<double, std::milli>(t_accum_end - t_accum_start).count();
@@ -897,9 +896,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
   // Precompute Angular Derivatives unnecessary because only used after regular derivative calculation
 
  // Thread-local storage to avoid race conditions and frequent memory allocations
-  std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> hessians(num_threads_, Eigen::Matrix<double, 6, 6>::Zero());
-  std::vector<std::vector<TargetGridLeafConstPtr>> neighborhoods(num_threads_);
-
+  for(auto& h : tls_hessians_) h.setZero();
 
   // Update hessian for each point, line 17 in Algorithm 2 [Magnusson 2009]
   #pragma omp parallel for num_threads(num_threads_) schedule(guided, 8)
@@ -923,7 +920,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
 
     // Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
     // Use thread-local vector to avoid allocation inside loop
-    auto& neighborhood = neighborhoods[tid];
+    auto& neighborhood = tls_neighborhoods_[tid];
     target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
 
     for (const auto& cell : neighborhood)
@@ -938,14 +935,14 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
          Eigen::Matrix3d c_inv = cell->getInverseCov ();
 
         // Update hessian, lines 21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
-        updateHessian (hessians[tid], point_gradient_, point_hessian_, x_trans, c_inv);
+        updateHessian (tls_hessians_[tid], point_gradient_, point_hessian_, x_trans, c_inv);
       }
     }
   }
 
     // Accumulate results from all threads
   for (int i = 0; i < num_threads_; i++) {
-    hessian += hessians[i];
+    hessian += tls_hessians_[i];
   }
 }
 

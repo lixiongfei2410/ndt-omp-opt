@@ -494,6 +494,12 @@ namespace pclomp
   //      Eigen::Matrix<double, 18, 6> point_hessian_;
 
     int num_threads_;
+    
+    // Thread-local storage to avoid reallocation
+    mutable std::vector<double> tls_scores_;
+    mutable std::vector<Eigen::Matrix<double, 6, 1>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 1>>> tls_score_gradients_;
+    mutable std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> tls_hessians_;
+    mutable std::vector<std::vector<TargetGridLeafConstPtr>> tls_neighborhoods_;
 
 	public:
 		NeighborSearchMethod search_method;
