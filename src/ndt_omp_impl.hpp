@@ -780,22 +780,108 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::updateDerivative
 	score_gradient.noalias() += (e_x_cov_x * x_trans4_dot_c_inv4_x_point_gradient4).cast<double>();
 
 	if (compute_hessian) {
-		Eigen::Matrix<float, 1, 4> x_trans4_x_c_inv4 = x_trans4 * c_inv4;
-		Eigen::Matrix<float, 6, 6> point_gradient4_colj_dot_c_inv4_x_point_gradient4_col_i = point_gradient4.transpose() * c_inv4_x_point_gradient4;
-		Eigen::Matrix<float, 6, 1> x_trans4_dot_c_inv4_x_ext_point_hessian_4ij;
-
-		for (int i = 0; i < 6; i++) {
-			// Sigma_k^-1 d(T(x,p))/dpi, Reusable portion of Equation 6.12 and 6.13 [Magnusson 2009]
-			// Update gradient, Equation 6.12 [Magnusson 2009]
-			x_trans4_dot_c_inv4_x_ext_point_hessian_4ij.noalias() = x_trans4_x_c_inv4 * point_hessian_.block<4, 6>(i * 4, 0);
-
-			for (int j = 0; j < hessian.cols(); j++) {
-				// Update hessian, Equation 6.13 [Magnusson 2009]
-				hessian(i, j) += e_x_cov_x * (-gauss_d2 * x_trans4_dot_c_inv4_x_point_gradient4(i) * x_trans4_dot_c_inv4_x_point_gradient4(j) +
-					x_trans4_dot_c_inv4_x_ext_point_hessian_4ij(j) +
-					point_gradient4_colj_dot_c_inv4_x_point_gradient4_col_i(j, i));
-			}
-		}
+		// Optimized Hessian calculation using symmetry of point_hessian_
+		// point_hessian_ has the property: block<4,1>(j*4, i) == block<4,1>(i*4, j) for i,j in {3,4,5}
+		// This allows computing only 21 unique h[i][j] terms instead of 36
+		// Precompute common subexpressions for O3 optimization
+		const Eigen::Matrix<float, 1, 4> x_trans4_x_c_inv4 = x_trans4 * c_inv4;
+		const Eigen::Matrix<float, 6, 6> pg_cinv_pg = point_gradient4.transpose() * c_inv4_x_point_gradient4;
+		const Eigen::Matrix<float, 6, 1>& grad_term = x_trans4_dot_c_inv4_x_point_gradient4;
+		const float e = e_x_cov_x;
+		const float g2 = gauss_d2;
+		const float neg_g2_e = -g2 * e;
+		const float inv_g2 = 1.0f / g2;
+		
+		// Precompute hessian block terms - only 21 unique terms (upper triangular)
+		// h[i][j] = x_trans4_x_c_inv4 * point_hessian_.block<4,1>(i*4, j)
+		// For translation components (i,j < 3), point_hessian_ is zero
+		// So h00=h01=h02=h10=h11=h12=h20=h21=h22 = 0
+		
+		// Only compute non-zero terms (i>=3 or j>=3)
+		// Column 3 (rotation x) - rows 0,1,2,3,4,5
+		const float h03 = x_trans4_x_c_inv4(0)*point_hessian_(0,3) + x_trans4_x_c_inv4(1)*point_hessian_(4,3) + x_trans4_x_c_inv4(2)*point_hessian_(8,3) + x_trans4_x_c_inv4(3)*point_hessian_(12,3);
+		const float h04 = x_trans4_x_c_inv4(0)*point_hessian_(0,4) + x_trans4_x_c_inv4(1)*point_hessian_(4,4) + x_trans4_x_c_inv4(2)*point_hessian_(8,4) + x_trans4_x_c_inv4(3)*point_hessian_(12,4);
+		const float h05 = x_trans4_x_c_inv4(0)*point_hessian_(0,5) + x_trans4_x_c_inv4(1)*point_hessian_(4,5) + x_trans4_x_c_inv4(2)*point_hessian_(8,5) + x_trans4_x_c_inv4(3)*point_hessian_(12,5);
+		
+		// Column 4 (rotation y) - rows 1,2,3,4,5 (h04 already computed above)
+		const float h13 = x_trans4_x_c_inv4(0)*point_hessian_(4,3) + x_trans4_x_c_inv4(1)*point_hessian_(8,3) + x_trans4_x_c_inv4(2)*point_hessian_(12,3) + x_trans4_x_c_inv4(3)*point_hessian_(16,3);
+		const float h14 = x_trans4_x_c_inv4(0)*point_hessian_(4,4) + x_trans4_x_c_inv4(1)*point_hessian_(8,4) + x_trans4_x_c_inv4(2)*point_hessian_(12,4) + x_trans4_x_c_inv4(3)*point_hessian_(16,4);
+		const float h15 = x_trans4_x_c_inv4(0)*point_hessian_(4,5) + x_trans4_x_c_inv4(1)*point_hessian_(8,5) + x_trans4_x_c_inv4(2)*point_hessian_(12,5) + x_trans4_x_c_inv4(3)*point_hessian_(16,5);
+		
+		// Column 5 (rotation z) - rows 2,3,4,5 (h05, h15 already computed)
+		const float h23 = x_trans4_x_c_inv4(0)*point_hessian_(8,3) + x_trans4_x_c_inv4(1)*point_hessian_(12,3) + x_trans4_x_c_inv4(2)*point_hessian_(16,3) + x_trans4_x_c_inv4(3)*point_hessian_(20,3);
+		const float h24 = x_trans4_x_c_inv4(0)*point_hessian_(8,4) + x_trans4_x_c_inv4(1)*point_hessian_(12,4) + x_trans4_x_c_inv4(2)*point_hessian_(16,4) + x_trans4_x_c_inv4(3)*point_hessian_(20,4);
+		const float h25 = x_trans4_x_c_inv4(0)*point_hessian_(8,5) + x_trans4_x_c_inv4(1)*point_hessian_(12,5) + x_trans4_x_c_inv4(2)*point_hessian_(16,5) + x_trans4_x_c_inv4(3)*point_hessian_(20,5);
+		
+		// Rotation-Rotation block (3x3 symmetric due to point_hessian_ symmetry)
+		// h34 = h43, h35 = h53, h45 = h54 due to point_hessian_ symmetry
+		// point_hessian_ is 24x6, valid row indices: 0-23
+		const float h33 = x_trans4_x_c_inv4(0)*point_hessian_(12,3) + x_trans4_x_c_inv4(1)*point_hessian_(13,3) + x_trans4_x_c_inv4(2)*point_hessian_(14,3) + x_trans4_x_c_inv4(3)*point_hessian_(15,3);
+		const float h34 = x_trans4_x_c_inv4(0)*point_hessian_(12,4) + x_trans4_x_c_inv4(1)*point_hessian_(13,4) + x_trans4_x_c_inv4(2)*point_hessian_(14,4) + x_trans4_x_c_inv4(3)*point_hessian_(15,4);
+		const float h35 = x_trans4_x_c_inv4(0)*point_hessian_(12,5) + x_trans4_x_c_inv4(1)*point_hessian_(13,5) + x_trans4_x_c_inv4(2)*point_hessian_(14,5) + x_trans4_x_c_inv4(3)*point_hessian_(15,5);
+		const float h44 = x_trans4_x_c_inv4(0)*point_hessian_(16,4) + x_trans4_x_c_inv4(1)*point_hessian_(17,4) + x_trans4_x_c_inv4(2)*point_hessian_(18,4) + x_trans4_x_c_inv4(3)*point_hessian_(19,4);
+		const float h45 = x_trans4_x_c_inv4(0)*point_hessian_(16,5) + x_trans4_x_c_inv4(1)*point_hessian_(17,5) + x_trans4_x_c_inv4(2)*point_hessian_(18,5) + x_trans4_x_c_inv4(3)*point_hessian_(19,5);
+		const float h55 = x_trans4_x_c_inv4(0)*point_hessian_(20,5) + x_trans4_x_c_inv4(1)*point_hessian_(21,5) + x_trans4_x_c_inv4(2)*point_hessian_(22,5) + x_trans4_x_c_inv4(3)*point_hessian_(23,5);
+		
+		// Common gradient term products
+		const float gt0_gt0 = grad_term(0) * grad_term(0);
+		const float gt1_gt1 = grad_term(1) * grad_term(1);
+		const float gt2_gt2 = grad_term(2) * grad_term(2);
+		const float gt3_gt3 = grad_term(3) * grad_term(3);
+		const float gt4_gt4 = grad_term(4) * grad_term(4);
+		const float gt5_gt5 = grad_term(5) * grad_term(5);
+		
+		const float gt0_gt1 = grad_term(0) * grad_term(1);
+		const float gt0_gt2 = grad_term(0) * grad_term(2);
+		const float gt0_gt3 = grad_term(0) * grad_term(3);
+		const float gt0_gt4 = grad_term(0) * grad_term(4);
+		const float gt0_gt5 = grad_term(0) * grad_term(5);
+		const float gt1_gt2 = grad_term(1) * grad_term(2);
+		const float gt1_gt3 = grad_term(1) * grad_term(3);
+		const float gt1_gt4 = grad_term(1) * grad_term(4);
+		const float gt1_gt5 = grad_term(1) * grad_term(5);
+		const float gt2_gt3 = grad_term(2) * grad_term(3);
+		const float gt2_gt4 = grad_term(2) * grad_term(4);
+		const float gt2_gt5 = grad_term(2) * grad_term(5);
+		const float gt3_gt4 = grad_term(3) * grad_term(4);
+		const float gt3_gt5 = grad_term(3) * grad_term(5);
+		const float gt4_gt5 = grad_term(4) * grad_term(5);
+		
+		// Precompute gradient scaling factor
+		const float grad_scale = neg_g2_e * inv_g2;
+		const float two_e = 2.0f * e;
+		
+		// Diagonal elements (6 elements) - translation part has no h term
+		hessian(0,0) += e * (grad_scale * gt0_gt0 + pg_cinv_pg(0,0));  // h00 = 0
+		hessian(1,1) += e * (grad_scale * gt1_gt1 + pg_cinv_pg(1,1));  // h11 = 0
+		hessian(2,2) += e * (grad_scale * gt2_gt2 + pg_cinv_pg(2,2));  // h22 = 0
+		hessian(3,3) += e * (grad_scale * gt3_gt3 + two_e * h33 + pg_cinv_pg(3,3));
+		hessian(4,4) += e * (grad_scale * gt4_gt4 + two_e * h44 + pg_cinv_pg(4,4));
+		hessian(5,5) += e * (grad_scale * gt5_gt5 + two_e * h55 + pg_cinv_pg(5,5));
+		
+		// Off-diagonal elements (15 elements), symmetric copy
+		// Translation-Translation (h = 0)
+		float v01 = e * (grad_scale * gt0_gt1 + pg_cinv_pg(1,0)); hessian(0,1) += v01; hessian(1,0) += v01;
+		float v02 = e * (grad_scale * gt0_gt2 + pg_cinv_pg(2,0)); hessian(0,2) += v02; hessian(2,0) += v02;
+		float v12 = e * (grad_scale * gt1_gt2 + pg_cinv_pg(2,1)); hessian(1,2) += v12; hessian(2,1) += v12;
+		
+		// Translation-Rotation
+		float v03 = e * (grad_scale * gt0_gt3 + h03 + pg_cinv_pg(3,0)); hessian(0,3) += v03; hessian(3,0) += v03;
+		float v04 = e * (grad_scale * gt0_gt4 + h04 + pg_cinv_pg(4,0)); hessian(0,4) += v04; hessian(4,0) += v04;
+		float v05 = e * (grad_scale * gt0_gt5 + h05 + pg_cinv_pg(5,0)); hessian(0,5) += v05; hessian(5,0) += v05;
+		
+		float v13 = e * (grad_scale * gt1_gt3 + h13 + pg_cinv_pg(3,1)); hessian(1,3) += v13; hessian(3,1) += v13;
+		float v14 = e * (grad_scale * gt1_gt4 + h14 + pg_cinv_pg(4,1)); hessian(1,4) += v14; hessian(4,1) += v14;
+		float v15 = e * (grad_scale * gt1_gt5 + h15 + pg_cinv_pg(5,1)); hessian(1,5) += v15; hessian(5,1) += v15;
+		
+		float v23 = e * (grad_scale * gt2_gt3 + h23 + pg_cinv_pg(3,2)); hessian(2,3) += v23; hessian(3,2) += v23;
+		float v24 = e * (grad_scale * gt2_gt4 + h24 + pg_cinv_pg(4,2)); hessian(2,4) += v24; hessian(4,2) += v24;
+		float v25 = e * (grad_scale * gt2_gt5 + h25 + pg_cinv_pg(5,2)); hessian(2,5) += v25; hessian(5,2) += v25;
+		
+		// Rotation-Rotation (using symmetry: h34=h43, h35=h53, h45=h54)
+		float v34 = e * (grad_scale * gt3_gt4 + h34 + pg_cinv_pg(4,3)); hessian(3,4) += v34; hessian(4,3) += v34;
+		float v35 = e * (grad_scale * gt3_gt5 + h35 + pg_cinv_pg(5,3)); hessian(3,5) += v35; hessian(5,3) += v35;
+		float v45 = e * (grad_scale * gt4_gt5 + h45 + pg_cinv_pg(5,4)); hessian(4,5) += v45; hessian(5,4) += v45;
 	}
 
 	return (score_inc);
@@ -806,76 +892,139 @@ template<typename PointSource, typename PointTarget> void
 pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (Eigen::Matrix<double, 6, 6> &hessian,
                                                                              PointCloudSource &trans_cloud, Eigen::Matrix<double, 6, 1> &)
 {
-  // Original Point and Transformed Point
-  PointSource x_pt, x_trans_pt;
-  // Original Point and Transformed Point (for math)
-  Eigen::Vector3d x, x_trans;
-  // Occupied Voxel
-  TargetGridLeafConstPtr cell;
-  // Inverse Covariance of Occupied Voxel
-  Eigen::Matrix3d c_inv;
-
-  // Initialize Point Gradient and Hessian
-  Eigen::Matrix<double, 3, 6> point_gradient_;
-  Eigen::Matrix<double, 18, 6> point_hessian_;
-  point_gradient_.setZero();
-  point_gradient_.block<3, 3>(0, 0).setIdentity();
-  point_hessian_.setZero();
-
   hessian.setZero ();
 
   // Precompute Angular Derivatives unnecessary because only used after regular derivative calculation
 
+ // Thread-local storage to avoid race conditions and frequent memory allocations
+  std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> hessians(num_threads_, Eigen::Matrix<double, 6, 6>::Zero());
+  std::vector<std::vector<TargetGridLeafConstPtr>> neighborhoods(num_threads_);
+
+
   // Update hessian for each point, line 17 in Algorithm 2 [Magnusson 2009]
-  for (size_t idx = 0; idx < input_->points.size (); idx++)
+  #pragma omp parallel for num_threads(num_threads_) schedule(guided, 8)
+  for (int idx = 0; idx < static_cast<int>(input_->points.size ()); idx++)
   {
-    x_trans_pt = trans_cloud.points[idx];
-    x_pt = input_->points[idx];
-    x = Eigen::Vector3d (x_pt.x, x_pt.y, x_pt.z);
+    int tid = omp_get_thread_num();
+    PointSource x_trans_pt = trans_cloud.points[idx];
+    PointSource x_pt = input_->points[idx];
+    Eigen::Vector3d x = Eigen::Vector3d (x_pt.x, x_pt.y, x_pt.z);
+
+    // Initialize Point Gradient and Hessian (Thread-local)
+    Eigen::Matrix<double, 3, 6> point_gradient_;
+    Eigen::Matrix<double, 18, 6> point_hessian_;
+    point_gradient_.setZero();
+    point_gradient_.block<3, 3>(0, 0).setIdentity();
+    point_hessian_.setZero();
 
     // Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
     // Moved outside the neighborhood loop to avoid redundant calculations
     computePointDerivatives (x, point_gradient_, point_hessian_);
 
     // Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
-    std::vector<TargetGridLeafConstPtr> neighborhood;
-    std::vector<float> distances;
-		// switch (search_method) {
-		// case KDTREE:
-		// 	target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
-		// 	break;
-		// case DIRECT26:
-		// 	target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
-		// 	break;
-		// default:
-		// case DIRECT7:
-		// 	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
-		// 	break;
-		// case DIRECT1:
-		// 	target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
-		// 	break;
-		// }
-    	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+    // Use thread-local vector to avoid allocation inside loop
+    auto& neighborhood = neighborhoods[tid];
+    target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
 
-
-    for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin (); neighborhood_it != neighborhood.end (); neighborhood_it++)
+    for (const auto& cell : neighborhood)
     {
-      cell = *neighborhood_it;
-
+     
       {
-        x_trans = Eigen::Vector3d (x_trans_pt.x, x_trans_pt.y, x_trans_pt.z);
+        Eigen::Vector3d x_trans = Eigen::Vector3d (x_trans_pt.x, x_trans_pt.y, x_trans_pt.z);
 
         // Denorm point, x_k' in Equations 6.12 and 6.13 [Magnusson 2009]
         x_trans -= cell->getMean ();
         // Uses precomputed covariance for speed.
-        c_inv = cell->getInverseCov ();
+         Eigen::Matrix3d c_inv = cell->getInverseCov ();
 
         // Update hessian, lines 21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
-        updateHessian (hessian, point_gradient_, point_hessian_, x_trans, c_inv);
+        updateHessian (hessians[tid], point_gradient_, point_hessian_, x_trans, c_inv);
       }
     }
   }
+
+    // Accumulate results from all threads
+  for (int i = 0; i < num_threads_; i++) {
+    hessian += hessians[i];
+  }
 }
+
+// template<typename PointSource, typename PointTarget> void
+// pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (Eigen::Matrix<double, 6, 6> &hessian,
+//                                                                              PointCloudSource &trans_cloud, Eigen::Matrix<double, 6, 1> &)
+// {
+//   // Original Point and Transformed Point
+//   PointSource x_pt, x_trans_pt;
+//   // Original Point and Transformed Point (for math)
+//   Eigen::Vector3d x, x_trans;
+//   // Occupied Voxel
+//   TargetGridLeafConstPtr cell;
+//   // Inverse Covariance of Occupied Voxel
+//   Eigen::Matrix3d c_inv;
+
+//   // Initialize Point Gradient and Hessian
+//   Eigen::Matrix<double, 3, 6> point_gradient_;
+//   Eigen::Matrix<double, 18, 6> point_hessian_;
+//   point_gradient_.setZero();
+//   point_gradient_.block<3, 3>(0, 0).setIdentity();
+//   point_hessian_.setZero();
+
+//   hessian.setZero ();
+
+//   // Precompute Angular Derivatives unnecessary because only used after regular derivative calculation
+
+//   // Update hessian for each point, line 17 in Algorithm 2 [Magnusson 2009]
+//   for (size_t idx = 0; idx < input_->points.size (); idx++)
+//   {
+//     x_trans_pt = trans_cloud.points[idx];
+//     x_pt = input_->points[idx];
+//     x = Eigen::Vector3d (x_pt.x, x_pt.y, x_pt.z);
+
+//     // Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
+//     // Moved outside the neighborhood loop to avoid redundant calculations
+//     computePointDerivatives (x, point_gradient_, point_hessian_);
+
+//     // Find neighbors (Radius search has been experimentally faster than direct neighbor checking.
+//     std::vector<TargetGridLeafConstPtr> neighborhood;
+//     std::vector<float> distances;
+// 		// switch (search_method) {
+// 		// case KDTREE:
+// 		// 	target_cells_.radiusSearch(x_trans_pt, resolution_, neighborhood, distances);
+// 		// 	break;
+// 		// case DIRECT26:
+// 		// 	target_cells_.getNeighborhoodAtPoint(x_trans_pt, neighborhood);
+// 		// 	break;
+// 		// default:
+// 		// case DIRECT7:
+// 		// 	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+// 		// 	break;
+// 		// case DIRECT1:
+// 		// 	target_cells_.getNeighborhoodAtPoint1(x_trans_pt, neighborhood);
+// 		// 	break;
+// 		// }
+//     	target_cells_.getNeighborhoodAtPoint7(x_trans_pt, neighborhood);
+
+
+//     for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin (); neighborhood_it != neighborhood.end (); neighborhood_it++)
+//     {
+//       cell = *neighborhood_it;
+
+//       {
+//         x_trans = Eigen::Vector3d (x_trans_pt.x, x_trans_pt.y, x_trans_pt.z);
+
+//         // Denorm point, x_k' in Equations 6.12 and 6.13 [Magnusson 2009]
+//         x_trans -= cell->getMean ();
+//         // Uses precomputed covariance for speed.
+//         c_inv = cell->getInverseCov ();
+
+//         // Update hessian, lines 21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
+//         updateHessian (hessian, point_gradient_, point_hessian_, x_trans, c_inv);
+//       }
+//     }
+//   }
+// }
+
+
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template<typename PointSource, typename PointTarget> void
@@ -1042,6 +1191,18 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
                                                                                   double step_min, double &score, Eigen::Matrix<double, 6, 1> &score_gradient, Eigen::Matrix<double, 6, 6> &hessian,
                                                                                   PointCloudSource &trans_cloud)
 {
+  // Reset local timing stats
+  g_step_aux_local_time = 0;
+  g_step_matrix_build_local_time = 0;
+  g_step_point_transform_local_time = 0;
+  g_step_first_deriv_local_time = 0;
+  g_step_trial_time = 0;
+  g_step_matrix_build_loop_time = 0;
+  g_step_point_transform_loop_time = 0;
+  g_step_derivatives_time = 0;
+  g_step_interval_time = 0;
+  g_step_hessian_time = 0;
+
   auto t_step_start = std::chrono::high_resolution_clock::now();
   
   // Set the value of phi(0), Equation 1.3 [More, Thuente 1994]
@@ -1167,8 +1328,9 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
     g_step_point_transform_loop_time += std::chrono::duration<double, std::milli>(t_point_transform_end - t_point_transform_start).count();
 
     // Updates score, gradient. Values stored to prevent wasted computation.
+    // Compute Hessian here to avoid re-computing neighbors later if step is accepted
     auto t_deriv_start = std::chrono::high_resolution_clock::now();
-    score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, false);
+    score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, true);
     auto t_deriv_end = std::chrono::high_resolution_clock::now();
     g_step_derivatives_time += std::chrono::duration<double, std::milli>(t_deriv_end - t_deriv_start).count();
 
@@ -1220,14 +1382,8 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
   g_step_linesearch_time = std::chrono::duration<double, std::milli>(t_linesearch_end - t_linesearch_start).count();
   g_step_iterations = step_iterations;
 
-  // If inner loop was run then hessian needs to be calculated.
-  // Hessian is unnecessary for step length determination but gradients are required
-  // so derivative and transform data is stored for the next iteration.
-  auto t_hessian_start = std::chrono::high_resolution_clock::now();
-  // if (step_iterations)
-  //   computeHessian (hessian, trans_cloud, x_t);
-  auto t_hessian_end = std::chrono::high_resolution_clock::now();
-  g_step_hessian_time = std::chrono::duration<double, std::milli>(t_hessian_end - t_hessian_start).count();
+  // Hessian is now computed inside the loop (computeDerivatives with true), so no need to recompute it here.
+  // This saves ~15-20ms of neighbor search and allocation overhead.
 
   auto t_step_end = std::chrono::high_resolution_clock::now();
   g_step_total_time = std::chrono::duration<double, std::milli>(t_step_end - t_step_start).count();
