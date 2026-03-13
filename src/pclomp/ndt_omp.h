@@ -494,6 +494,38 @@ namespace pclomp
   //      Eigen::Matrix<double, 18, 6> point_hessian_;
 
     int num_threads_;
+
+    // Timing statistics struct to replace static globals
+    struct DebugStats {
+      double init_time = 0;
+      double guess_transform_time = 0;
+      double first_deriv_time = 0;
+      double deriv_alloc_time = 0;
+      double deriv_angle_time = 0;
+      double deriv_parallel_total = 0;
+      double deriv_max_neighbor = 0;
+      double deriv_max_point_deriv = 0;
+      double deriv_max_update = 0;
+      double deriv_accum_time = 0;
+      double deriv_total_time = 0;
+      std::vector<double> deriv_thread_neighbor_time;
+      std::vector<int> deriv_thread_point_count;
+
+      // Per-step stats (reset each step)
+      double step_aux_local_time = 0;
+      double step_matrix_build_local_time = 0;
+      double step_point_transform_local_time = 0;
+      double step_first_deriv_local_time = 0;
+      double step_linesearch_time = 0;
+      double step_hessian_time = 0;
+      int step_iterations = 0;
+      double step_trial_time = 0;
+      double step_matrix_build_loop_time = 0;
+      double step_point_transform_loop_time = 0;
+      double step_derivatives_time = 0;
+      double step_interval_time = 0;
+      double step_total_time = 0;
+    } stats_;
     
     // Thread-local storage to avoid reallocation
     mutable std::vector<double> tls_scores_;

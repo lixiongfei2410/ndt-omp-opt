@@ -421,14 +421,18 @@ pclomp::VoxelGridCovariance<PointT>::getNeighborhoodAtPoint7(const PointT& refer
 {
 	neighbors.clear();
 
-	Eigen::MatrixXi relative_coordinates(3, 7);
-	relative_coordinates.setZero();
-	relative_coordinates(0, 1) = 1;
-	relative_coordinates(0, 2) = -1;
-	relative_coordinates(1, 3) = 1;
-	relative_coordinates(1, 4) = -1;
-	relative_coordinates(2, 5) = 1;
-	relative_coordinates(2, 6) = -1;
+  // Use static const to avoid heap allocation (Eigen::MatrixXi is dynamic) on every call
+	static const Eigen::MatrixXi relative_coordinates = []{
+        Eigen::MatrixXi mat(3, 7);
+        mat.setZero();
+        mat(0, 1) = 1;
+        mat(0, 2) = -1;
+        mat(1, 3) = 1;
+        mat(1, 4) = -1;
+        mat(2, 5) = 1;
+        mat(2, 6) = -1;
+        return mat;
+    }();
 
 	return getNeighborhoodAtPoint(relative_coordinates, reference_point, neighbors);
 }
@@ -439,7 +443,8 @@ template<typename PointT> int
 pclomp::VoxelGridCovariance<PointT>::getNeighborhoodAtPoint1(const PointT& reference_point, std::vector<LeafConstPtr> &neighbors) const
 {
 	neighbors.clear();
-	return getNeighborhoodAtPoint(Eigen::MatrixXi::Zero(3,1), reference_point, neighbors);
+  static const Eigen::MatrixXi relative_coordinates = Eigen::MatrixXi::Zero(3, 1);
+	return getNeighborhoodAtPoint(relative_coordinates, reference_point, neighbors);
 }
 
 
